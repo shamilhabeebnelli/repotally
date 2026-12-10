@@ -227,6 +227,234 @@ func isTestFile(name string) bool {
 
 func readmeName(name string) bool {
 	lower := strings.ToLower(name)
+// Copyright (C) 2026 Shamil Habeeb Nelli
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const version = "1.0.0"
+
+// lineCountCap is the largest file we read for line and TODO counting.
+const lineCountCap = 2 << 20 // 2 MiB
+
+type langStat struct {
+	Name  string `json:"name"`
+	Files int    `json:"files"`
+	Bytes int64  `json:"bytes"`
+	Lines int    `json:"lines"`
+}
+
+type fileStat struct {
+	Path  string `json:"path"`
+	Bytes int64  `json:"bytes"`
+}
+
+type dirStat struct {
+	Path  string `json:"path"`
+	Bytes int64  `json:"bytes"`
+	Files int    `json:"files"`
+}
+
+type report struct {
+	Root      string     `json:"root"`
+	Files     int        `json:"files"`
+	Dirs      int        `json:"dirs"`
+	Bytes     int64      `json:"bytes"`
+	Lines     int        `json:"lines"`
+	Binary    int        `json:"binary_files"`
+	Skipped   int        `json:"skipped_large"`
+	Todos     int        `json:"todos"`
+	Languages []langStat `json:"languages"`
+	Biggest   []fileStat `json:"biggest_files"`
+	TopDirs   []dirStat  `json:"top_directories"`
+	Readme    string     `json:"readme,omitempty"`
+	License   string     `json:"license,omitempty"`
+	TestFiles int        `json:"test_files"`
+	CI        string     `json:"ci,omitempty"`
+}
+
+// ---------------------------------------------------------------- languages
+
+var langByExt = map[string]string{
+	".go": "Go", ".py": "Python", ".js": "JavaScript", ".mjs": "JavaScript",
+	".cjs": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript",
+	".jsx": "JavaScript", ".c": "C", ".h": "C", ".cc": "C++", ".cpp": "C++",
+	".hpp": "C++", ".rs": "Rust", ".java": "Java", ".kt": "Kotlin",
+	".rb": "Ruby", ".php": "PHP", ".pl": "Perl", ".pm": "Perl",
+	".cs": "C#", ".swift": "Swift", ".scala": "Scala", ".hs": "Haskell",
+	".lua": "Lua", ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell",
+	".sql": "SQL", ".html": "HTML", ".htm": "HTML", ".css": "CSS",
+	".scss": "CSS", ".md": "Markdown", ".json": "JSON", ".yaml": "YAML",
+	".yml": "YAML", ".toml": "TOML", ".xml": "XML", ".txt": "Text",
+	".ex": "Elixir", ".exs": "Elixir", ".erl": "Erlang", ".clj": "Clojure",
+	".dart": "Dart", ".zig": "Zig", ".nim": "Nim", ".r": "R", ".jl": "Julia",
+}
+
+func langOf(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if l, ok := langByExt[ext]; ok {
+		return l
+	}
+	if ext == "" {
+		return "other"
+	}
+	return "other"
+}
+
+// ---------------------------------------------------------------- gitignore
+
+type gitPattern struct {
+	pattern string
+	dirOnly bool
+	negate  bool
+	anchor  bool
+}
+
+// parseGitignore turns .gitignore text into patterns. Blank lines and
+// comments are dropped; the rest follow the common subset: '!' negation,
+// trailing '/' for directories, leading '/' to anchor at the root.
+func parseGitignore(text string) []gitPattern {
+	var pats []gitPattern
+	sc := bufio.NewScanner(strings.NewReader(text))
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), " \t")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		p := gitPattern{}
+		if strings.HasPrefix(line, "!") {
+			p.negate = true
+			line = line[1:]
+		}
+		if strings.HasSuffix(line, "/") {
+			p.dirOnly = true
+			line = strings.TrimSuffix(line, "/")
+		}
+		if strings.HasPrefix(line, "/") {
+			p.anchor = true
+			line = strings.TrimPrefix(line, "/")
+		}
+		if line == "" {
+			continue
+		}
+		p.pattern = line
+		pats = append(pats, p)
+	}
+	return pats
+}
+
+func globMatch(pattern, name string) bool {
+	ok, err := path.Match(pattern, name)
+	if err != nil {
+		return false
+	}
+	return ok
+}
+
+// ignored reports whether rel (slash separated, relative to the root) is
+// ignored. The last matching pattern wins, so later '!' rules can un-ignore.
+func ignored(rel string, isDir bool, pats []gitPattern) bool {
+	base := path.Base(rel)
+	result := false
+	for _, p := range pats {
+		if p.dirOnly && !isDir {
+			continue
+		}
+		var hit bool
+		switch {
+		case p.anchor || strings.Contains(p.pattern, "/"):
+			hit = globMatch(p.pattern, rel) || strings.HasPrefix(rel, p.pattern+"/")
+		default:
+			hit = globMatch(p.pattern, base)
+		}
+		if hit {
+			result = !p.negate
+		}
+	}
+	return result
+}
+
+// ---------------------------------------------------------------- scanning
+
+func isBinary(head []byte) bool {
+	for _, b := range head {
+		if b == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func countLines(data []byte) int {
+	if len(data) == 0 {
+		return 0
+	}
+	n := 0
+	for _, b := range data {
+		if b == '\n' {
+			n++
+		}
+	}
+	if data[len(data)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
+func countTodos(data []byte) int {
+	n := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		up := strings.ToUpper(line)
+		if strings.Contains(up, "TODO") || strings.Contains(up, "FIXME") {
+			n++
+		}
+	}
+	return n
+}
+
+func isTestFile(name string) bool {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasSuffix(lower, "_test.go"):
+		return true
+	case strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".py"):
+		return true
+	case strings.HasSuffix(lower, "_test.py"):
+		return true
+	case strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec."):
+		return true
+	case strings.HasSuffix(lower, "test.java") || strings.HasSuffix(lower, "tests.cs"):
+		return true
+	case strings.HasSuffix(lower, "_test.rb") || strings.HasSuffix(lower, "_test.rs"):
+		return true
+	}
+	return false
+}
+
+func readmeName(name string) bool {
+	lower := strings.ToLower(name)
 	return strings.HasPrefix(lower, "readme")
 }
 
@@ -470,7 +698,7 @@ func printHuman(rep *report, top int) {
 	var bits []string
 	bits = append(bits, yesNo("README", rep.Readme))
 	bits = append(bits, yesNo("license", rep.License))
-	bits = append(bits, fmt.Sprintf("tests %d files", rep.TestFiles))
+	bits = append(bits, fmt.Sprintf("tests %d %s", rep.TestFiles, plural(rep.TestFiles)))
 	bits = append(bits, yesNo("CI", rep.CI))
 	fmt.Println(strings.Join(bits, " · "))
 	fmt.Printf("todos: %d (TODO/FIXME)\n", rep.Todos)
