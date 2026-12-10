@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <rect width="240" height="240" rx="52" fill="#0b1220"/>
+  <!-- tally marks: counting the repo -->
+  <g stroke="#34d399" stroke-width="13" stroke-linecap="round">
+    <line x1="46" y1="88" x2="46" y2="164"/>
+    <line x1="74" y1="88" x2="74" y2="164"/>
+    <line x1="102" y1="88" x2="102" y2="164"/>
+    <line x1="130" y1="88" x2="130" y2="164"/>
+    <line x1="38" y1="146" x2="138" y2="106"/>
+  </g>
+  <!-- bold N beside the tally -->
+  <g stroke="#f8fafc" stroke-width="13" stroke-linecap="square" fill="none">
+    <line x1="162" y1="164" x2="162" y2="88"/>
+    <line x1="162" y1="88" x2="192" y2="164"/>
+    <line x1="192" y1="164" x2="192" y2="88"/>
+  </g>
+</svg>
